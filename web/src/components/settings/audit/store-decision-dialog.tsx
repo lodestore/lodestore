@@ -46,7 +46,9 @@ export function StoreChange({ store }: { store: IntegrityStore }) {
 	const same = sameAddress(store);
 	const both = was && !same && <Address label={words.was} value={was} />;
 	const current = now && <Address label={words.now} value={now} />;
-	if (change === "key" || change === "contents") {
+	// One not in use has no `change`; without an old address, that is the same.
+	const unnamed = change == null && !was && now;
+	if (change === "key" || change === "contents" || unnamed) {
 		return was && !same ? (
 			<>
 				<div>{words.otherKeyMoved}</div>

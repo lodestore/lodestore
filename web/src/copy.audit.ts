@@ -706,7 +706,8 @@ export const audit = {
 		today: (time: string) => `today, ${time}`,
 		onAt: (date: string, time: string) => `on ${date} at ${time}`,
 		mismatch: "The log does not match its anchors",
-		problems: (n: number) => `${count(n)} problems found`,
+		problems: (n: number, more: boolean) =>
+			`${more ? "More than " : ""}${count(n)} problems found`,
 		overflow:
 			"More than 100,000 breaks were found. They can't be acknowledged, so nothing is deleted from the audit log.",
 		covers: (repo: string, when: string, record: number) =>
@@ -735,6 +736,8 @@ export const audit = {
 	acknowledge: {
 		title: "Acknowledge the gap?",
 		body: "The alert closes. The gap stays visible in the log for good, with your name.",
+		bodyMore:
+			"Not every problem is listed: the alert stays until the rest are acknowledged too. The gaps stay visible in the log for good, with your name.",
 		lost: (from: number, to: number, when?: string) =>
 			`${from === to ? `Record ${count(from)}` : `Records ${count(from)} to ${count(to)}`}${when ? `, ${when},` : ""} can't be recovered here`,
 		compare:

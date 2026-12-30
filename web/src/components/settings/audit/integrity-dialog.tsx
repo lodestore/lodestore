@@ -54,9 +54,12 @@ function summary({ outcome, checked_at, records }: AuditIntegrity) {
 /** What one repository confirms, and what can be decided about it. */
 function Store({
 	store,
+	mismatch,
 	onDecide,
 }: {
 	store: IntegrityStore;
+	/** The log does not match: no repository is shown as a success then. */
+	mismatch: boolean;
 	onDecide: (
 		kind: Decision["kind"],
 		event: React.MouseEvent<HTMLElement>,
@@ -115,11 +118,13 @@ function Store({
 		: warns
 			? TriangleAlert
 			: confirmed
-				? ShieldCheck
+				? mismatch
+					? Server
+					: ShieldCheck
 				: Clock;
 	const tone = warns
 		? "text-warning"
-		: confirmed
+		: confirmed && !mismatch
 			? "text-success"
 			: "text-muted-foreground";
 	const decidable = !unused && !confirmed && state != null;
@@ -198,9 +203,11 @@ function Acknowledged({ data }: { data: AuditIntegrity }) {
 
 function Details({
 	data,
+	stale,
 	onClose,
 }: {
 	data: AuditIntegrity;
+	stale: boolean;
 	onClose: () => void;
 }) {
 	const queryClient = useQueryClient();
@@ -228,6 +235,7 @@ function Details({
 						<Store
 							key={store.id}
 							store={store}
+							mismatch={data.outcome === "mismatch"}
 							onDecide={(kind, event) => {
 								opener.current = event.currentTarget;
 								setDecision({ id: store.id, kind });
@@ -242,6 +250,11 @@ function Details({
 					used.length > 0 && used.every((s) => s.state === "confirmed"),
 				)}
 			</p>
+			{stale && !start.error && (
+				<Alert variant="destructive" role="alert">
+					<AlertDescription>{copy.audit.integrity.loadFailed}</AlertDescription>
+				</Alert>
+			)}
 			{start.error && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
@@ -284,11 +297,14 @@ function Details({
 export function IntegrityDialog({
 	open,
 	data,
+	stale,
 	onOpenChange,
 	onCloseAutoFocus,
 }: {
 	open: boolean;
 	data: AuditIntegrity;
+	/** The result could not be asked again. */
+	stale: boolean;
 	onOpenChange: (open: boolean) => void;
 	onCloseAutoFocus: (event: Event) => void;
 }) {
@@ -303,7 +319,11 @@ export function IntegrityDialog({
 					<DialogTitle className="text-2xl">{text.title}</DialogTitle>
 					<DialogDescription>{summary(data)}</DialogDescription>
 				</DialogHeader>
-				<Details data={data} onClose={() => onOpenChange(false)} />
+				<Details
+					data={data}
+					stale={stale}
+					onClose={() => onOpenChange(false)}
+				/>
 			</DialogContent>
 		</Dialog>
 	);

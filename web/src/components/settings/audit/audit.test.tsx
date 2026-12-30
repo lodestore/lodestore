@@ -1378,6 +1378,22 @@ describe("check details", () => {
 		expect(sent).toMatchObject([{ use, reason: "Because" }]);
 	});
 
+	it("says that the address is the same where only the key changed", async () => {
+		const { decision } = await deciding(
+			() => HttpResponse.json(integrity()),
+			auditStore("s3-main", {
+				state: "not_used",
+				address: "s3-main.example/bucket",
+				old_address: null,
+			}),
+			"Use again",
+		);
+		expect(decision).toHaveTextContent(
+			"Another key or other contents at the same address",
+		);
+		expect(decision).not.toHaveTextContent("Now:");
+	});
+
 	it("keeps the focus on the row when its new button may go too", async () => {
 		const { user, decision, box } = await deciding(
 			() =>
@@ -2023,6 +2039,33 @@ describe("integrity line", () => {
 			await screen.findByText(/Records match the anchors in 2/),
 		).toBeInTheDocument();
 	});
+
+	it("does not keep an earlier success when the result fails to load again", async () => {
+		const click = userEvent.setup();
+		await checked({});
+		await screen.findByText(/Records match the anchors in 2/);
+		await click.click(
+			within(line()).getByRole("button", { name: "Check details" }),
+		);
+		const box = await screen.findByRole("dialog", { name: "Integrity check" });
+		server.use(
+			http.post(
+				"/api/v1/audit/integrity/check",
+				() => new HttpResponse(null, { status: 202 }),
+			),
+			http.get("/api/v1/audit/integrity", () =>
+				apiError(500, "internal", "boom"),
+			),
+		);
+		await click.click(within(box).getByRole("button", { name: "Check now" }));
+
+		expect(
+			await within(box).findByText("Could not load the check result."),
+		).toBeInTheDocument();
+		expect(line()).toHaveTextContent("Could not load the check result.");
+		expect(line()).not.toHaveTextContent("Records match");
+		expect(line().querySelector(".text-success")).toBeNull();
+	});
 });
 
 const gap = (over: Partial<AuditIntegrity> = {}): Partial<AuditIntegrity> => ({
@@ -2146,6 +2189,28 @@ describe("mismatch", () => {
 				.getAllByRole("listitem")
 				.map((li) => li.querySelector("p")?.textContent),
 		).toEqual(["254 records are missing", "Record 3 was changed"]);
+	});
+
+	it("says that not every problem is listed", async () => {
+		const click = userEvent.setup();
+		await checked(
+			gap({ problems: [problem(), problem({ id: "p-2" })], more: true }),
+		);
+		expect(alert()).toHaveTextContent("More than 2 problems found");
+		await click.click(screen.getByRole("button", { name: "Acknowledge gap" }));
+		const box = await screen.findByRole("dialog");
+		expect(box).toHaveTextContent("Not every problem is listed");
+		expect(box).not.toHaveTextContent("The alert closes");
+	});
+
+	it("shows no repository as a success", async () => {
+		const click = userEvent.setup();
+		await checked(gap());
+		await click.click(screen.getByRole("button", { name: "Check details" }));
+		const box = await screen.findByRole("dialog", { name: "Integrity check" });
+		expect(box).toHaveTextContent("mismatch found");
+		expect(box.querySelector(".text-success")).toBeNull();
+		expect(box.querySelector(".lucide-shield-check")).toBeNull();
 	});
 
 	it.each([

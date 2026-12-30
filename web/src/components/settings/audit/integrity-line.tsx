@@ -83,14 +83,14 @@ function Mismatch({
 	head?: number;
 	children: React.ReactNode;
 }) {
-	const { problems, overflow, stores } = data;
+	const { problems, more, overflow, stores } = data;
 	const [only] = problems;
 	return (
 		<Alert variant="destructive" role="alert">
 			<ShieldAlert aria-hidden />
 			<AlertTitle>
 				{problems.length > 1
-					? text.problems(problems.length)
+					? text.problems(problems.length, more)
 					: only
 						? problemTitle(only)
 						: text.mismatch}
@@ -175,17 +175,18 @@ export function IntegrityLine() {
 	);
 
 	let body: React.ReactNode;
-	if (data === undefined) {
-		body = query.isError ? (
+	// An earlier result says nothing of now, unless it is a warning.
+	if (query.isError && data?.outcome !== "mismatch") {
+		body = (
 			<Line icon={TriangleAlert} tone="text-warning" words={text.loadFailed}>
 				<Button variant="outline" onClick={() => void query.refetch()}>
 					{copy.errors.retry}
 				</Button>
 				{kept}
 			</Line>
-		) : (
-			<Skeleton className="h-10" />
 		);
+	} else if (data === undefined) {
+		body = <Skeleton className="h-10" />;
 	} else if (data.outcome === "mismatch") {
 		body = (
 			<Mismatch data={data} head={head}>
@@ -273,6 +274,7 @@ export function IntegrityLine() {
 				<IntegrityDialog
 					open={details}
 					data={data}
+					stale={query.isError}
 					onOpenChange={setDetails}
 					onCloseAutoFocus={(event) => {
 						event.preventDefault();

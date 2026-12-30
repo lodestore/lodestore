@@ -242,7 +242,9 @@ export function AcknowledgeGapDialog({
 			>
 				<DialogHeader>
 					<DialogTitle className="text-2xl">{text.title}</DialogTitle>
-					<DialogDescription>{text.body}</DialogDescription>
+					<DialogDescription>
+						{data.more ? text.bodyMore : text.body}
+					</DialogDescription>
 				</DialogHeader>
 				<AcknowledgeForm
 					data={data}
