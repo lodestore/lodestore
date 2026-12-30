@@ -6,7 +6,11 @@ import {
 	TriangleAlert,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { useGetAuditIntegrity, useListAuditRecords } from "@/api/gen/endpoints";
+import {
+	useGetAuditIntegrity,
+	useGetAuditRetention,
+	useListAuditRecords,
+} from "@/api/gen/endpoints";
 import type { AuditIntegrity } from "@/api/gen/model";
 import { AcknowledgeGapDialog } from "@/components/settings/audit/acknowledge-gap-dialog";
 import {
@@ -16,6 +20,7 @@ import {
 	when,
 } from "@/components/settings/audit/integrity";
 import { IntegrityDialog } from "@/components/settings/audit/integrity-dialog";
+import { RetentionDialog } from "@/components/settings/audit/retention-dialog";
 import { Alert, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -156,6 +161,18 @@ export function IntegrityLine() {
 		</Button>
 	);
 
+	const retention = useGetAuditRetention().data;
+	const [keeping, setKeeping] = useState(false);
+	const keptButton = useRef<HTMLButtonElement>(null);
+	const kept = retention && (
+		<Button ref={keptButton} variant="outline" onClick={() => setKeeping(true)}>
+			<Clock aria-hidden />
+			{retention.days == null
+				? copy.audit.retention.unknown
+				: copy.audit.retention.kept(retention.days)}
+		</Button>
+	);
+
 	let body: React.ReactNode;
 	if (data === undefined) {
 		body = query.isError ? (
@@ -163,6 +180,7 @@ export function IntegrityLine() {
 				<Button variant="outline" onClick={() => void query.refetch()}>
 					{copy.errors.retry}
 				</Button>
+				{kept}
 			</Line>
 		) : (
 			<Skeleton className="h-10" />
@@ -183,6 +201,7 @@ export function IntegrityLine() {
 					</Button>
 				)}
 				{detailsButton}
+				{kept}
 			</Mismatch>
 		);
 	} else {
@@ -190,6 +209,7 @@ export function IntegrityLine() {
 		body = (
 			<Line icon={icon} tone={tone} words={words}>
 				{detailsButton}
+				{kept}
 			</Line>
 		);
 	}
@@ -219,6 +239,20 @@ export function IntegrityLine() {
 						event.preventDefault();
 						const button = opener.current;
 						if (!done.current && button?.isConnected) button.focus();
+						else line.current?.focus();
+					}}
+				/>
+			)}
+			{retention !== undefined && (
+				<RetentionDialog
+					open={keeping}
+					retention={retention}
+					onOpenChange={setKeeping}
+					onDetails={openDetails}
+					onCloseAutoFocus={(event) => {
+						event.preventDefault();
+						const button = keptButton.current;
+						if (button?.isConnected) button.focus();
 						else line.current?.focus();
 					}}
 				/>

@@ -3,6 +3,7 @@ import type {
 	AuditActorName,
 	AuditIntegrity,
 	AuditItem,
+	AuditRetention,
 	IntegrityProblem,
 	IntegrityStore,
 } from "@/api/gen/model";
@@ -214,6 +215,25 @@ export function mockIntegrity(first: AuditIntegrity) {
 	return answer;
 }
 
+export function period(over: Partial<AuditRetention> = {}): AuditRetention {
+	return {
+		days: 365,
+		problem: null,
+		oldest_at: at(10, "09:00"),
+		records: 12704,
+		started_at: at(10, "09:00"),
+		...over,
+	};
+}
+
+export function mockRetention(first: AuditRetention) {
+	const answer = { now: first };
+	server.use(
+		http.get("/api/v1/audit/retention", () => HttpResponse.json(answer.now)),
+	);
+	return answer;
+}
+
 export function mockAudit(
 	items: AuditItem[],
 	options: {
@@ -226,6 +246,7 @@ export function mockAudit(
 ) {
 	const asked: URLSearchParams[] = [];
 	mockIntegrity(integrity());
+	mockRetention(period());
 	server.use(
 		http.get("/api/v1/audit/records", ({ request }) => {
 			const params = new URL(request.url).searchParams;

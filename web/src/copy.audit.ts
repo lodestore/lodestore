@@ -739,6 +739,52 @@ export const audit = {
 		changed: "The log changed since the last check. Look at the gap again.",
 		failed: "acknowledge the gap",
 	},
+	retention: {
+		kept: (days: number) =>
+			days % 365 === 0
+				? `Kept for ${plural(days / 365, "year")}`
+				: `Kept for ${plural(days, "day")}`,
+		unknown: "Kept until the period is set again",
+		title: "Keep records for",
+		body: "Older records are deleted by the server. A single record can't be deleted.",
+		days: "Days",
+		daysHelp: "At least 90.",
+		daysInvalid: "Enter a number of days from 90 to 3650.",
+		deleted: (n: number) => `${plural(n, "record")} will be deleted`,
+		older: (n: number, date: string) =>
+			`${n === 1 ? "It is" : "They are"} older than ${date}. This can't be undone. Export ${n === 1 ? "it" : "them"} first if you need ${n === 1 ? "it" : "them"}.`,
+		countFailed: "Could not count the records that would be deleted.",
+		records: (n: number, oldest?: string) =>
+			`${plural(n, "record is", "records are")} kept${oldest ? `, the oldest from ${oldest}` : ""}.`,
+		keep: (n: number) => `Keep for ${plural(n, "day")}`,
+		save: "Save",
+		cancel: "Cancel",
+		failed: "change how long records are kept",
+	},
+	export: {
+		open: "Export",
+		title: "Export audit log",
+		body: (from: string, to: string) =>
+			`${from} to ${to}. The export is recorded too.`,
+		bodyAll: (to: string) =>
+			`Every record up to ${to}. The export is recorded too.`,
+		choice: "What to export",
+		every: "Every record, JSONL",
+		everyBody:
+			"The lode command can check this file against the anchors without the server.",
+		filteredJsonl: "Only what matches the filter, JSONL",
+		filteredCsv: "Only what matches the filter, CSV",
+		records: (n: number) => `${plural(n, "record")}.`,
+		spreadsheet: (n: number) => `${plural(n, "record")}, for a spreadsheet.`,
+		gaps: "Can't be checked: records between them are left out.",
+		unchecked: "Can't be checked.",
+		missing:
+			"Records are missing. The export stops at the gap until it is acknowledged.",
+		sensitive: "The file contains user names, addresses and file paths.",
+		cancel: "Cancel",
+		confirm: "Export",
+		failed: "export the audit log",
+	},
 	check: {
 		open: "Check details",
 		title: "Integrity check",

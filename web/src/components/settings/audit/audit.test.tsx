@@ -13,6 +13,8 @@ import {
 	integrity,
 	mockAudit,
 	mockIntegrity,
+	mockRetention,
+	period,
 	policyChange,
 	problem,
 	record,
@@ -120,7 +122,6 @@ describe("audit feed", () => {
 
 		expect(days()).toEqual(["Today, December 28", "Yesterday, December 27"]);
 		expect(screen.queryByText("Done", { selector: "li *" })).toBeNull();
-		expect(screen.queryByText(/export/i)).toBeNull();
 	});
 
 	it("shows an outcome only when it is not Done, and a refusal is not red", async () => {
@@ -1356,6 +1357,324 @@ describe("check details", () => {
 		await click.click(within(top).getByRole("button", { name: "Close" }));
 		await waitFor(() => expect(top).not.toBeInTheDocument());
 		expect(within(box).getByRole("textbox")).toHaveValue("Restored");
+	});
+});
+
+describe("how long records are kept", () => {
+	/** The page with the dialog of the period open. */
+	async function kept(
+		over: Parameters<typeof period>[0] = {},
+		counted = 11420,
+	) {
+		const user = userEvent.setup();
+		mockAudit(f1);
+		const answer = mockRetention(period(over));
+		const previews: string[] = [];
+		const sent: unknown[] = [];
+		server.use(
+			http.get("/api/v1/audit/retention/preview", ({ request }) => {
+				previews.push(new URL(request.url).searchParams.get("days") ?? "");
+				return HttpResponse.json({
+					records: counted,
+					before: new Date(2026, 8, 29).getTime(),
+				});
+			}),
+			http.put("/api/v1/audit/retention", async ({ request }) => {
+				sent.push(await request.json());
+				return new HttpResponse(null, { status: 204 });
+			}),
+		);
+		await open();
+		const button = await screen.findByRole("button", { name: /^Kept / });
+		await user.click(button);
+		const box = await screen.findByRole("dialog", { name: "Keep records for" });
+		const field = within(box).getByRole("textbox", { name: "Days" });
+		const submit = () =>
+			within(box).getByRole("button", { name: /^(Keep for|Save)/ });
+		const type = async (days: string) => {
+			await user.clear(field);
+			await user.type(field, days);
+		};
+		return { user, button, box, field, submit, type, previews, sent, answer };
+	}
+
+	it.each<[number | null, string]>([
+		[365, "Kept for 1 year"],
+		[730, "Kept for 2 years"],
+		[90, "Kept for 90 days"],
+		[null, "Kept until the period is set again"],
+	])("names a period of %s days", async (days, name) => {
+		mockAudit(f1);
+		mockRetention(period({ days }));
+		await open();
+		expect(await screen.findByRole("button", { name })).toBeVisible();
+	});
+
+	it("opens with the period it has and returns the focus", async () => {
+		const { user, button, box, field, submit, previews } = await kept();
+		expect(box).toHaveTextContent(
+			"Older records are deleted by the server. A single record can't be deleted.",
+		);
+		expect(box).toHaveTextContent("At least 90.");
+		expect(field).toHaveValue("365");
+		expect(submit()).toBeDisabled();
+		expect(previews).toEqual([]);
+		await user.click(within(box).getByRole("button", { name: "Cancel" }));
+		await waitFor(() => expect(button).toHaveFocus());
+	});
+
+	it.each(["89", "3651", "a year"])("refuses %s days", async (days) => {
+		const { user, box, submit, type, sent, previews } = await kept();
+		await type(days);
+		await user.click(submit());
+		expect(box).toHaveTextContent("Enter a number of days from 90 to 3650.");
+		expect(sent).toEqual([]);
+		expect(previews).toEqual([]);
+	});
+
+	it("says what a shorter period deletes before it is set", async () => {
+		const { user, button, box, submit, type, previews, sent } = await kept();
+		await type("90");
+		expect(submit()).toBeDisabled();
+		await within(box).findByText("11,420 records will be deleted");
+		expect(box).toHaveTextContent(
+			"They are older than Sep 29, 2026. This can't be undone. Export them first if you need them.",
+		);
+		expect(previews).toEqual(["90"]);
+		expect(submit()).toHaveTextContent("Keep for 90 days");
+		await user.click(submit());
+		await waitFor(() => expect(box).not.toBeInTheDocument());
+		expect(sent).toEqual([{ days: 90 }]);
+		await waitFor(() => expect(button).toHaveFocus());
+	});
+
+	it.each([
+		["a longer period", "3650", 11420],
+		["nothing to delete", "90", 0],
+	])("warns of nothing with %s", async (_, days, counted) => {
+		const { user, box, submit, type, sent } = await kept({}, counted);
+		await type(days);
+		await waitFor(() => expect(submit()).toBeEnabled());
+		expect(box).not.toHaveTextContent("will be deleted");
+		await user.click(submit());
+		await waitFor(() => expect(sent).toEqual([{ days: Number(days) }]));
+	});
+
+	it("counts for any period while the current one is unknown", async () => {
+		const { box, field, submit, type, previews } = await kept({ days: null });
+		expect(field).toHaveValue("");
+		await type("3650");
+		await within(box).findByText("11,420 records will be deleted");
+		expect(previews).toEqual(["3650"]);
+		expect(submit()).toBeEnabled();
+	});
+
+	it("keeps the field and waits for the count when it fails", async () => {
+		const { user, box, field, submit, type } = await kept();
+		let fails = true;
+		server.use(
+			http.get("/api/v1/audit/retention/preview", () =>
+				fails
+					? apiError(500, "internal", "boom")
+					: HttpResponse.json({ records: 1, before: 0 }),
+			),
+		);
+		await type("100");
+		await within(box).findByText(
+			"Could not count the records that would be deleted.",
+			undefined,
+			{ timeout: 4000 },
+		);
+		expect(field).toHaveValue("100");
+		expect(submit()).toBeDisabled();
+		fails = false;
+		await user.click(
+			within(box).getByRole("button", { name: "Retry loading" }),
+		);
+		await within(box).findByText("1 record will be deleted");
+		expect(submit()).toBeEnabled();
+	});
+
+	it("says why nothing is deleted and leads to the check", async () => {
+		const { user, box, button } = await kept({
+			problem:
+				"The audit log doesn't match its anchors, so nothing is deleted. Acknowledge the gap first.",
+		});
+		expect(button).toHaveTextContent("Kept for 1 year");
+		expect(box).toHaveTextContent(
+			"nothing is deleted. Acknowledge the gap first.",
+		);
+		expect(box).toHaveTextContent(
+			"12,704 records are kept, the oldest from Dec 10, 2026.",
+		);
+		await user.click(
+			within(box).getByRole("button", { name: "Check details" }),
+		);
+		expect(
+			await screen.findByRole("dialog", { name: "Integrity check" }),
+		).toBeVisible();
+	});
+
+	it.each([
+		[
+			"no repository",
+			() => apiError(409, "repository_required", "Connect a repository first."),
+			"Connect a repository first.",
+		],
+		[
+			"the log refuses",
+			() => auditRefusal("audit.change_retention"),
+			"Retention not changed",
+		],
+	])("keeps what was typed when %s", async (_, reply, words) => {
+		const { user, box, field, submit, type } = await kept();
+		server.use(http.put("/api/v1/audit/retention", reply));
+		await type("400");
+		await user.click(submit());
+		expect(await within(box).findByText(words)).toBeVisible();
+		expect(field).toHaveValue("400");
+	});
+});
+
+describe("export", () => {
+	const frames = () =>
+		Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe[hidden]"));
+	afterEach(() => {
+		for (const frame of frames()) frame.remove();
+	});
+
+	async function exporting(search = "") {
+		const user = userEvent.setup();
+		const asked = mockAudit(f1, { total: 37 });
+		await open(search);
+		const button = screen.getByRole("button", { name: "Export" });
+		await user.click(button);
+		const box = await screen.findByRole("dialog", { name: "Export audit log" });
+		const start = async () => {
+			await user.click(within(box).getByRole("button", { name: "Export" }));
+			await waitFor(() => expect(frames()).toHaveLength(1));
+			const url = new URL(frames()[0].src);
+			return {
+				path: url.pathname,
+				params: Object.fromEntries(url.searchParams),
+			};
+		};
+		return { user, button, box, start, asked };
+	}
+
+	it("words the approved frame and takes every record of the period", async () => {
+		const { box, start, button } = await exporting();
+		expect(box).toHaveTextContent(
+			"Nov 28 to Dec 28, 2026. The export is recorded too.",
+		);
+		await waitFor(() =>
+			expect(box).toHaveTextContent(
+				"37 records. The lode command can check this file against the anchors without the server.",
+			),
+		);
+		expect(box).toHaveTextContent(
+			"37 records.Can't be checked: records between them are left out.",
+		);
+		expect(box).toHaveTextContent("37 records, for a spreadsheet.");
+		expect(box).toHaveTextContent(
+			"The file contains user names, addresses and file paths.",
+		);
+		expect(box).not.toHaveTextContent("Records are missing");
+		expect(await start()).toEqual({
+			path: "/api/v1/audit/export",
+			params: {
+				scope: "all",
+				format: "jsonl",
+				from: String(NOW - 30 * DAY),
+				to: String(NOW),
+			},
+		});
+		expect(box).not.toBeInTheDocument();
+		await waitFor(() => expect(button).toHaveFocus());
+	});
+
+	it.each([
+		["JSONL", "jsonl"],
+		["CSV", "csv"],
+	])("takes what every filter selects as %s", async (name, format) => {
+		const { user, box, start, asked } = await exporting(
+			"?q=nginx&actor=u-marta&action=restores&outcome=done&object=host%3Ah-web-01&period=7d",
+		);
+		await user.click(
+			within(box).getByRole("radio", { name: new RegExp(`filter, ${name}`) }),
+		);
+		const filters = {
+			q: "nginx",
+			actor: "u-marta",
+			group: "restores",
+			outcome: "done",
+			object_kind: "host",
+			object_id: "h-web-01",
+			from: String(NOW - 7 * DAY),
+		};
+		expect((await start()).params).toEqual({
+			...filters,
+			scope: "filtered",
+			format,
+			to: String(NOW),
+		});
+		// The counts are of the same stretch and filters as the file.
+		expect(Object.fromEntries(asked[asked.length - 1])).toEqual({
+			...filters,
+			to: String(NOW),
+		});
+	});
+
+	it("names all time and works with nothing to take", async () => {
+		const user = userEvent.setup();
+		mockAudit([], { total: 0 });
+		await open("?period=all");
+		await user.click(screen.getByRole("button", { name: "Export" }));
+		const box = await screen.findByRole("dialog");
+		expect(box).toHaveTextContent("Every record up to Dec 28, 2026.");
+		await user.click(within(box).getByRole("button", { name: "Export" }));
+		await waitFor(() => expect(frames()).toHaveLength(1));
+		expect(new URL(frames()[0].src).searchParams.has("from")).toBe(false);
+	});
+
+	it("says that the file stops at a gap", async () => {
+		const user = userEvent.setup();
+		await checked(gap(), [record(17950)]);
+		await user.click(screen.getByRole("button", { name: "Export" }));
+		const box = await screen.findByRole("dialog");
+		expect(box).toHaveTextContent(
+			"Records are missing. The export stops at the gap until it is acknowledged.",
+		);
+	});
+
+	it("shows why the journal refused the file", async () => {
+		const { start } = await exporting();
+		await start();
+		const [frame] = frames();
+		const doc = frame.contentDocument as Document;
+		doc.open();
+		doc.write(
+			`<pre>${JSON.stringify({
+				code: "audit_unavailable",
+				action: "audit.export",
+				message: "The server could not write this action to the audit log.",
+			})}</pre>`,
+		);
+		doc.close();
+		frame.dispatchEvent(new Event("load"));
+		expect((await screen.findAllByText("Export not started"))[0]).toBeVisible();
+		expect(
+			screen.getAllByText(
+				"The server could not write this action to the audit log.",
+			)[0],
+		).toBeVisible();
+	});
+
+	it("is not offered without the right to read the log", async () => {
+		useSignedIn({ role: "operator" });
+		mockAudit([]);
+		await open();
+		expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
 	});
 });
 
