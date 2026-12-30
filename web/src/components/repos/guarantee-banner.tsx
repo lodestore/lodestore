@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Info, TriangleAlert } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import {
 	getGetRepositoryQueryKey,
 	getListRepositoriesQueryKey,
@@ -18,6 +18,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 const STRENGTH: Record<string, number> = {
@@ -87,7 +88,7 @@ export function GuaranteeBanner({
 	repository: RepositoryDetail;
 }) {
 	const queryClient = useQueryClient();
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const canAccept = useCan()("repos:write");
 	const refetch = () =>
 		Promise.all([
@@ -107,7 +108,12 @@ export function GuaranteeBanner({
 					void refetch();
 					return;
 				}
-				setError(copy.errors.submit(copy.guarantee.acceptFailed, e.message));
+				setError(
+					failure(
+						e,
+						copy.errors.submit(copy.guarantee.acceptFailed, e.message),
+					),
+				);
 			},
 			onSuccess: refetch,
 		},

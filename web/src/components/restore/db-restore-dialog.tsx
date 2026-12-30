@@ -41,6 +41,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
@@ -349,9 +350,12 @@ function Form({
 		error.code === "db_exists" ||
 		error.code === "step_up_required"
 			? undefined
-			: (REFUSED.has(error.code) ? copy.errors.refused : copy.errors.submit)(
-					text.failed,
-					error.message,
+			: failure(
+					error,
+					(REFUSED.has(error.code) ? copy.errors.refused : copy.errors.submit)(
+						text.failed,
+						error.message,
+					),
 				);
 
 	const host = target?.hostname ?? "";

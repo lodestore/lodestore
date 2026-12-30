@@ -1,5 +1,5 @@
 import { CircleAlert, Info } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { ApiError } from "@/api/fetcher";
 import { connectRepository } from "@/api/gen/endpoints";
 import type { CheckResult, RepositorySummary } from "@/api/gen/model";
@@ -10,6 +10,7 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { type Draft, toApiDraft } from "./draft";
 import { SecretInput, StepCard, StepHeading } from "./parts";
 import { text } from "./text";
@@ -31,7 +32,7 @@ export function ConnectExistingStep({
 	const [password, setPassword] = useState("");
 	const [recoveryKey, setRecoveryKey] = useState("");
 	const [pending, setPending] = useState(false);
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 
 	const value = method === "password" ? password : recoveryKey;
 
@@ -65,11 +66,14 @@ export function ConnectExistingStep({
 				return;
 			}
 			setError(
-				copy.errors.submit(
-					text.connectAction,
-					cause instanceof ApiError
-						? cause.message.replace(/\.$/, "")
-						: undefined,
+				failure(
+					cause,
+					copy.errors.submit(
+						text.connectAction,
+						cause instanceof ApiError
+							? cause.message.replace(/\.$/, "")
+							: undefined,
+					),
 				),
 			);
 		}

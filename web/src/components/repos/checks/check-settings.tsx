@@ -34,6 +34,7 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 
 const CHECK_DELAY_MS = 400;
 const MAX_FILES = 1000;
@@ -279,7 +280,7 @@ function CheckSettingsForm({
 						queryKey: getGetCheckStatusQueryKey(repositoryId),
 					});
 				}
-				toast.error(copy.errors.submit(text.saveFailed, error.message));
+				toastFailure(error, copy.errors.submit(text.saveFailed, error.message));
 			},
 		},
 	});

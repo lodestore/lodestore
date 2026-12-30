@@ -45,7 +45,7 @@ The web interface asks for your own password again before a change to users when
 
 ## Who did what
 
-The server records sign-ins, changes, restores, downloads and refused requests in its audit log. An `admin` reads and exports it through the [REST API](/docs/reference/api/#audit-log); a token with `audit:read` can fetch it into another system. What is recorded, and what the log does not protect against, is in the [threat model](/docs/security/threat-model/#audit-log).
+The server records sign-ins, changes, restores, downloads and refused requests in its audit log. An `admin` reads, checks and exports it under **Settings, Audit log**; a token with `audit:read` can fetch it into another system. See [Audit log](/docs/guides/audit-log/). What is recorded, and what the log does not protect against, is in the [threat model](/docs/security/threat-model/#audit-log).
 
 ## Keep a second administrator
 

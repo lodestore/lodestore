@@ -42,6 +42,7 @@ import {
 	toAgentPayload,
 } from "@/components/wizard/draft";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { offlineAgents, onlineAgents } from "@/lib/plural";
 import { presetOf } from "@/lib/presets";
 
@@ -75,7 +76,7 @@ function Body({
 	const access = useStorageAccess(repositoryId);
 	const [agent, setAgent] = useState<AgentSecrets>(emptyAgent);
 	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const replaceKey = useReplaceKey();
 	const replaceOptions = useReplaceAgentOptions();
 
@@ -154,9 +155,12 @@ function Body({
 		} catch (e) {
 			if (e instanceof ApiError && e.code === "step_up_required") return;
 			setError(
-				copy.errors.submit(
-					copy.limit.failed,
-					e instanceof Error ? e.message : undefined,
+				failure(
+					e,
+					copy.errors.submit(
+						copy.limit.failed,
+						e instanceof Error ? e.message : undefined,
+					),
 				),
 			);
 		} finally {

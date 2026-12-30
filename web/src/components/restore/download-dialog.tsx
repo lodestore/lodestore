@@ -2,13 +2,18 @@ import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useId, useState } from "react";
 import { toast } from "sonner";
+import { ApiError } from "@/api/fetcher";
 import {
 	getCreateDownloadMutationKey,
 	getListJobsQueryKey,
 	useCreateDownload,
 	useListRestoreHosts,
 } from "@/api/gen/endpoints";
-import type { ArchiveFormat, RestoreSnapshot } from "@/api/gen/model";
+import type {
+	ArchiveFormat,
+	ErrorBody,
+	RestoreSnapshot,
+} from "@/api/gen/model";
 import { TextWithPaths } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -24,6 +29,7 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { archiveName } from "@/lib/snapshot";
 
 const TOAST_MS = 8000;
@@ -38,10 +44,7 @@ const FORMATS = Object.keys(text.formats) as ArchiveFormat[];
  * page instead (server unreachable, frame refused).
  */
 // ponytail: frames of successful downloads stay in the DOM until the page reloads.
-export function startDownload(
-	url: string,
-	onError: (message?: string) => void,
-) {
+export function startDownload(url: string, onError: (error: ApiError) => void) {
 	const frame = document.createElement("iframe");
 	frame.hidden = true;
 	frame.addEventListener("load", () => {
@@ -49,11 +52,16 @@ export function startDownload(
 		const body = doc?.body?.textContent?.trim();
 		frame.remove();
 		if (doc && !body) return;
-		let message: string | undefined;
+		let answer: Partial<ErrorBody> | undefined;
 		try {
-			message = (JSON.parse(body ?? "") as { message?: string }).message;
+			answer = JSON.parse(body ?? "") as Partial<ErrorBody>;
 		} catch {}
-		onError(message);
+		// A frame does not tell its status.
+		onError(
+			new ApiError(0, answer?.code ?? "", answer?.message ?? "", undefined, {
+				action: answer?.action ?? undefined,
+			}),
+		);
 	});
 	frame.src = url;
 	document.body.append(frame);
@@ -95,10 +103,13 @@ function DownloadForm({
 								void navigate({ to: "/jobs/$id", params: { id: jobId } }),
 						},
 					});
-					startDownload(url, (message) => {
+					startDownload(url, (error) => {
 						toast.dismiss(started);
-						toast.error(
-							<TextWithPaths text={copy.errors.submit(text.failed, message)} />,
+						toastFailure(
+							error,
+							<TextWithPaths
+								text={copy.errors.submit(text.failed, error.message)}
+							/>,
 							{
 								duration: TOAST_MS,
 							},
@@ -110,7 +121,8 @@ function DownloadForm({
 					onDone();
 				},
 				onError: (error) =>
-					toast.error(
+					toastFailure(
+						error,
 						<TextWithPaths
 							text={copy.errors.submit(text.failed, error.message)}
 						/>,

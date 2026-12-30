@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 
 export function DeletePolicyDialog({
 	name,
@@ -74,7 +75,9 @@ export function DeletePolicyDialog({
 				</AlertDialogHeader>
 				{remove.isError && (
 					<Alert variant="destructive" role="alert">
-						<AlertDescription>{remove.error.message}</AlertDescription>
+						<AlertDescription>
+							{failure(remove.error, remove.error.message)}
+						</AlertDescription>
 					</Alert>
 				)}
 				<AlertDialogFooter>

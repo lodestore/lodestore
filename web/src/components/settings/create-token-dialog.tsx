@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 const text = copy.tokens;
@@ -274,7 +275,13 @@ function CreateTokenBody({
 			{create.isError && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
-						{copy.errors.submit(text.dialog.createAction, create.error.message)}
+						{failure(
+							create.error,
+							copy.errors.submit(
+								text.dialog.createAction,
+								create.error.message,
+							),
+						)}
 					</AlertDescription>
 				</Alert>
 			)}

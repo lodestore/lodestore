@@ -5,15 +5,15 @@ import { describe, expect, it } from "vitest";
 
 const SRC = join(process.cwd(), "src");
 
-function tsxFiles(dir: string): string[] {
+function sourceFiles(dir: string, ext: RegExp): string[] {
 	return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
 		const p = join(dir, e.name);
-		if (e.isDirectory()) return e.name === "gen" ? [] : tsxFiles(p);
-		return p.endsWith(".tsx") ? [p] : [];
+		if (e.isDirectory()) return e.name === "gen" ? [] : sourceFiles(p, ext);
+		return ext.test(p) ? [p] : [];
 	});
 }
 
-const files = tsxFiles(SRC).map((p) => {
+const files = sourceFiles(SRC, /\.tsx$/).map((p) => {
 	const text = readFileSync(p, "utf8");
 	return {
 		rel: relative(SRC, p).split(sep).join("/"),
@@ -137,5 +137,136 @@ describe("control borders", () => {
 				true,
 			),
 		).toEqual([]);
+	});
+});
+
+// Requests that change nothing: the server does not record them.
+const READ_ONLY = new Set([
+	"cancelFind",
+	"checkHostKey",
+	"checkStorage",
+	"createDownload",
+	"retentionPreview",
+	"sourceOptions",
+	"startFind",
+	"summarizeSelection",
+	"validate",
+	"validateCheckSettings",
+	"validatePolicy",
+	"verify",
+	"verifyKey",
+	"verifyLink",
+]);
+
+// Files that show an error or call a mutation, but never a recorded one.
+const NEVER_RECORDED: Record<string, string> = {
+	"web/src/components/labels-editor.tsx": "shows its own input validation",
+	"web/src/components/policies/retention-preview.tsx":
+		"counts and changes nothing",
+	"web/src/components/restore/file-browser.tsx": "reads only",
+	"web/src/components/restore/find/find-status.tsx": "reads only",
+	"web/src/components/restore/restore-workspace.tsx": "reads only",
+	"web/src/components/restore/search-results.tsx": "reads only",
+	"web/src/components/ui/field.tsx": "prints what it is given",
+	"web/src/components/wizard/agent-rights-tasks.tsx": "reads only",
+};
+
+// A request whose refusal another file shows; that file is checked instead.
+const SHOWN_BY: Record<string, string> = {
+	"web/src/lib/session.ts": "web/src/components/route-error.tsx",
+};
+
+describe("audit refusals", () => {
+	const endpoints = readFileSync(join(SRC, "api/gen/endpoints.ts"), "utf8");
+	const operations = [
+		...endpoints.matchAll(
+			/export const (\w+) = \((?:(?!export const)[\s\S])*?method: '(?:POST|PUT|PATCH|DELETE)'/g,
+		),
+	].map((m) => m[1]);
+	const changing = new Set(
+		operations
+			.filter((name) => !READ_ONLY.has(name))
+			.flatMap((name) => [name, `use${name[0].toUpperCase()}${name.slice(1)}`]),
+	);
+
+	/** Whether the file takes a changing request from the generated client. */
+	const calls = (text: string) =>
+		[
+			...text.matchAll(/import \{([^}]*)\} from "@\/api\/gen\/endpoints"/g),
+		].some((m) =>
+			m[1].split(",").some((name) => changing.has(name.trim().split(" ")[0])),
+		);
+
+	const sources = sourceFiles(SRC, /\.tsx?$/)
+		.map((p) => ({
+			path: `web/src/${relative(SRC, p).split(sep).join("/")}`,
+			text: readFileSync(p, "utf8"),
+		}))
+		.filter(
+			(f) =>
+				!f.path.startsWith("web/src/test/") &&
+				!f.path.includes(".test.") &&
+				f.path !== "web/src/lib/failure.tsx",
+		);
+
+	const shows = (text: string) =>
+		/from "@\/lib\/failure"/.test(text) &&
+		/\b(?:failure|toastFailure)\(/.test(text);
+
+	const acts = (text: string) =>
+		calls(text) || /\.mutate(?:Async)?\(|[eE]rror\??\.message\b/.test(text);
+
+	/** Where each `failure(…)` and `toastFailure(…)` call starts and ends. */
+	function covered(text: string): [number, number][] {
+		return [...text.matchAll(/\b(?:failure|toastFailure)\(/g)].map((m) => {
+			let end = m.index + m[0].length;
+			for (let depth = 1; depth > 0 && end < text.length; end++) {
+				if (text[end] === "(") depth++;
+				if (text[end] === ")") depth--;
+			}
+			return [m.index, end];
+		});
+	}
+
+	it("knows the changing requests of the API", () => {
+		expect(operations).toContain("createRestore");
+		expect([...READ_ONLY].filter((n) => !operations.includes(n))).toEqual([]);
+	});
+
+	it("every failed action shows an audit failure", () => {
+		const found = sources
+			.filter(
+				(f) =>
+					!(f.path in NEVER_RECORDED) &&
+					!(f.path in SHOWN_BY) &&
+					acts(f.text) &&
+					!shows(f.text),
+			)
+			.map((f) => f.path);
+		expect(found).toEqual([]);
+	});
+
+	it("every submit and refusal text goes through failure()", () => {
+		const found = sources.flatMap((f) => {
+			const spans = covered(f.text);
+			return [...f.text.matchAll(/\berrors\.(?:submit|refused)\b/g)]
+				.filter((m) => !spans.some(([a, b]) => m.index > a && m.index < b))
+				.map((m) => `${f.path}:${f.text.slice(0, m.index).split("\n").length}`);
+		});
+		expect(found).toEqual([]);
+	});
+
+	it("the exceptions are still needed and hold", () => {
+		for (const path of Object.keys(NEVER_RECORDED)) {
+			const text = sources.find((f) => f.path === path)?.text ?? "";
+			expect(acts(text), `${path} needs no exception`).toBe(true);
+			expect(calls(text), `${path} makes a recorded request`).toBe(false);
+		}
+		for (const [path, shownBy] of Object.entries(SHOWN_BY)) {
+			const caller = sources.find((f) => f.path === path)?.text ?? "";
+			const viewer = sources.find((f) => f.path === shownBy)?.text ?? "";
+			expect(calls(caller), `${path} needs no exception`).toBe(true);
+			expect(shows(viewer), `${shownBy} shows no refusal`).toBe(true);
+		}
 	});
 });

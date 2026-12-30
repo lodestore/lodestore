@@ -88,6 +88,19 @@ const dateTimeSeconds = new Intl.DateTimeFormat("en", {
 
 export const formatDateTimeSeconds = (ms: number) => dateTimeSeconds.format(ms);
 
+const date = new Intl.DateTimeFormat("en", { dateStyle: "medium" });
+
+export const formatDate = (ms: number) => date.format(ms);
+
+const exact = new Intl.DateTimeFormat("en", {
+	dateStyle: "medium",
+	timeStyle: "medium",
+	hourCycle: "h23",
+});
+
+/** `Dec 28, 2026, 14:32:08`. */
+export const formatExact = (ms: number) => exact.format(ms);
+
 export function formatMode(mode: number) {
 	const bit = (mask: number, on: string) => (mode & mask ? on : "-");
 	const special = (exec: number, flag: number, lower: string, upper: string) =>

@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { RoleOptions } from "./role-options";
 import { forbidden, useRefreshUsers } from "./user-action-dialogs";
 import { holdOpen, UserLinkView } from "./user-link-view";
@@ -110,7 +111,10 @@ function InviteBody({
 			{create.isError && !refused && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
-						{copy.errors.submit(text.action, create.error.message)}
+						{failure(
+							create.error,
+							copy.errors.submit(text.action, create.error.message),
+						)}
 					</AlertDescription>
 				</Alert>
 			)}

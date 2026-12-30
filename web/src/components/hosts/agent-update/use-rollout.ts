@@ -19,6 +19,7 @@ import type {
 	StartRollout,
 } from "@/api/gen/model";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 
 const ACTIVE_MS = 5_000;
 const IDLE_MS = 30_000;
@@ -61,7 +62,7 @@ export function useRollout() {
 			queryKey: getAgentUpdateStatusQueryKey(),
 		});
 	const onError = (error: Error) => {
-		toast.error(error.message);
+		toastFailure(error, error.message);
 		reloadStatus();
 	};
 	const onStartError = (error: Error) => {
@@ -70,7 +71,7 @@ export function useRollout() {
 			reloadStatus();
 			return;
 		}
-		toast.error(error.message);
+		toastFailure(error, error.message);
 	};
 	const mutation = { onSuccess: refresh, onError };
 

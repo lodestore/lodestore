@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { CircleAlert } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 import { ApiError } from "@/api/fetcher";
 import { useCreateAdmin, verify } from "@/api/gen/endpoints";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -16,6 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal } from "@/lib/failure";
 import { redirectIfSignedIn, sessionQuery, statusQuery } from "@/lib/session";
 
 const MIN_PASSWORD = 12;
@@ -51,7 +52,7 @@ function SetupPage() {
 	const [confirm, setConfirm] = useState("");
 	const [passwordInvalid, setPasswordInvalid] = useState(false);
 	const [mismatch, setMismatch] = useState(false);
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const [linkRejected, setLinkRejected] = useState(false);
 
 	const verifyFailed = check.error instanceof ApiError && check.error.status;
@@ -105,11 +106,16 @@ function SetupPage() {
 						setError(copy.login.rateLimited(e.retryAfter ?? 60));
 						return;
 					}
-					if (e instanceof ApiError && e.status === 503) {
+					if (e instanceof ApiError && e.status === 503 && !isAuditRefusal(e)) {
 						setError(copy.login.busy(e.retryAfter ?? 5));
 						return;
 					}
-					setError(copy.errors.submit("create the administrator", e.message));
+					setError(
+						failure(
+							e,
+							copy.errors.submit("create the administrator", e.message),
+						),
+					);
 				},
 			},
 		);
@@ -136,9 +142,12 @@ function SetupPage() {
 							? copy.login.rateLimited(check.error.retryAfter ?? 60)
 							: check.error instanceof ApiError && check.error.status === 503
 								? copy.login.busy(check.error.retryAfter ?? 5)
-								: copy.errors.submit(
-										"check the setup link",
-										check.error.message,
+								: failure(
+										check.error,
+										copy.errors.submit(
+											"check the setup link",
+											check.error.message,
+										),
 									)}
 					</AlertDescription>
 				</Alert>

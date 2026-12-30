@@ -3,7 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CatalogStatus } from "@/api/gen/model";
-import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	repository,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 const status = (over: Partial<CatalogStatus> = {}): CatalogStatus => ({
@@ -267,5 +274,22 @@ describe("restore timeline during a rebuild", () => {
 		expect(
 			screen.queryByText("More snapshots may still appear."),
 		).not.toBeInTheDocument();
+	});
+});
+
+describe("catalog rebuild: an audit refusal", () => {
+	it("comes before what the last rebuild left", async () => {
+		open([status({ phase: "failed", error: "access denied" })]);
+		server.use(
+			http.post("/api/v1/repositories/repo-1/catalog/rebuild", () =>
+				auditRefusal("catalog.rebuild"),
+			),
+		);
+		await userEvent.click(
+			await screen.findByRole("button", { name: "Rebuild catalog" }),
+		);
+		expect(await screen.findByText("Catalog not rebuilt")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(screen.queryByText(/Access denied/)).toBeNull();
 	});
 });

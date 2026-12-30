@@ -26,6 +26,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal, toastFailure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 const text = copy.gc.markers;
@@ -61,7 +62,7 @@ export function UnlockMarkersDialog({
 				});
 				if (error.status !== 409) return;
 				setOpen(false);
-				toast.error(copy.errors.submit(text.failed, error.message));
+				toastFailure(error, copy.errors.submit(text.failed, error.message));
 			},
 		},
 	});
@@ -103,11 +104,16 @@ export function UnlockMarkersDialog({
 				{unlock.isError && (
 					<Alert variant="destructive" role="alert">
 						<CircleAlert aria-hidden />
-						<AlertTitle>{text.failedTitle}</AlertTitle>
+						{!isAuditRefusal(unlock.error) && (
+							<AlertTitle>{text.failedTitle}</AlertTitle>
+						)}
 						<AlertDescription>
-							<TextWithPaths
-								text={copy.errors.submit(text.failed, unlock.error.message)}
-							/>
+							{failure(
+								unlock.error,
+								<TextWithPaths
+									text={copy.errors.submit(text.failed, unlock.error.message)}
+								/>,
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

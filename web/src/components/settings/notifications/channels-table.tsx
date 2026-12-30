@@ -41,6 +41,7 @@ import {
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 
 const text = copy.notifications.table;
@@ -147,7 +148,8 @@ function RowActions({
 					}
 				},
 				onError: (error) =>
-					toast.error(
+					toastFailure(
+						error,
 						copy.notifications.test.toastFailed(channel.name, error.message),
 					),
 				onSettled: () => {

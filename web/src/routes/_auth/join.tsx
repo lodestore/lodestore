@@ -6,7 +6,7 @@ import {
 	useNavigate,
 } from "@tanstack/react-router";
 import { CircleAlert } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 import { ApiError } from "@/api/fetcher";
 import { useAcceptLink, verifyLink } from "@/api/gen/endpoints";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -21,6 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal } from "@/lib/failure";
 import { sessionQuery } from "@/lib/session";
 
 const MIN_PASSWORD = 12;
@@ -40,11 +41,13 @@ function JoinPage() {
 const status = (error: unknown) =>
 	error instanceof ApiError ? error.status : undefined;
 
-function failure(error: Error, action: string) {
+function linkError(error: Error, action: string) {
 	const retryAfter = error instanceof ApiError ? error.retryAfter : undefined;
 	if (status(error) === 429) return copy.login.rateLimited(retryAfter ?? 60);
-	if (status(error) === 503) return copy.login.busy(retryAfter ?? 5);
-	return copy.errors.submit(action, error.message);
+	if (status(error) === 503 && !isAuditRefusal(error)) {
+		return copy.login.busy(retryAfter ?? 5);
+	}
+	return failure(error, copy.errors.submit(action, error.message));
 }
 
 function toLogin(navigate: ReturnType<typeof useNavigate>) {
@@ -66,7 +69,7 @@ function Heading({ title, lead }: { title: string; lead: string }) {
 	);
 }
 
-function ErrorAlert({ text }: { text: string }) {
+function ErrorAlert({ text }: { text: ReactNode }) {
 	return (
 		<Alert variant="destructive">
 			<CircleAlert aria-hidden />
@@ -108,7 +111,7 @@ function JoinLink({ token }: { token: string }) {
 		);
 	}
 	if (check.error) {
-		return <ErrorAlert text={failure(check.error, copy.join.checkAction)} />;
+		return <ErrorAlert text={linkError(check.error, copy.join.checkAction)} />;
 	}
 	const link = check.data;
 	if (!link) {
@@ -219,7 +222,9 @@ function JoinLink({ token }: { token: string }) {
 						)}
 					</Field>
 					{accept.error && (
-						<ErrorAlert text={failure(accept.error, copy.join.submitAction)} />
+						<ErrorAlert
+							text={linkError(accept.error, copy.join.submitAction)}
+						/>
 					)}
 					<Button
 						type="submit"

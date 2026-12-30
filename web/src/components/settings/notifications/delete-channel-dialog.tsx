@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 
 const text = copy.notifications.delete;
 const TOAST_MS = 4000;
@@ -73,7 +74,10 @@ export function DeleteChannelDialog({
 				{remove.isError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							{copy.errors.submit(text.action, remove.error.message)}
+							{failure(
+								remove.error,
+								copy.errors.submit(text.action, remove.error.message),
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

@@ -3,7 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	repository,
+	useSignedIn,
+} from "@/test/app";
 import { server, storagePresets } from "@/test/server";
 
 const PASSWORD = "correct horse battery";
@@ -1132,5 +1139,37 @@ describe("guarantee consent", () => {
 		expect(
 			screen.getByRole("button", { name: "Continue to recovery key" }),
 		).toBeEnabled();
+	});
+});
+
+describe("repository wizard: an audit refusal", () => {
+	it("keeps the step, what was typed and the recovery key", async () => {
+		mockServer();
+		server.use(
+			http.post("/api/v1/repositories/wizard/:id/commit", () =>
+				auditRefusal("repository.create"),
+			),
+		);
+		const user = userEvent.setup();
+		renderApp("/welcome");
+		await toAccess(user);
+		await checkStorage(user);
+		const key = "lode-rk1-aaaa-bbbb-wxyz";
+		await user.type(
+			await screen.findByLabelText("Repository password"),
+			PASSWORD,
+		);
+		await user.type(screen.getByLabelText("Confirm password"), PASSWORD);
+		await user.type(
+			screen.getByLabelText("Type the last group of the key"),
+			"wxyz",
+		);
+		await user.click(screen.getByRole("button", { name: "Create repository" }));
+
+		expect(await screen.findByText("Repository not added")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(screen.getByLabelText("Repository password")).toHaveValue(PASSWORD);
+		expect(document.body).toHaveTextContent(key.slice(0, 8));
+		expect(screen.getByText("wxyz")).toBeInTheDocument();
 	});
 });

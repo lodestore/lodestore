@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { formatDateTime } from "@/lib/format";
 
 type Followup = {
@@ -170,7 +171,10 @@ export function RevokeHostDialog({
 					{revoke.isError && (
 						<Alert variant="destructive" role="alert">
 							<AlertDescription>
-								{copy.errors.submit("revoke the host", revoke.error.message)}
+								{failure(
+									revoke.error,
+									copy.errors.submit("revoke the host", revoke.error.message),
+								)}
 							</AlertDescription>
 						</Alert>
 					)}

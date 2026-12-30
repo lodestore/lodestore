@@ -8,7 +8,13 @@ import type {
 	DbSnapshotFacts,
 	DbTargetServer,
 } from "@/api/gen/model";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import {
 	DB_HOST,
 	DB_SNAP,
@@ -594,4 +600,22 @@ describe("Database restore dialog for an operator", { timeout: 30_000 }, () => {
 			);
 		},
 	);
+});
+
+describe("Database restore: an audit refusal", { timeout: 30_000 }, () => {
+	it("is shown once and keeps the typed name", async () => {
+		const { user, dialog } = await open({
+			post: () => auditRefusal("restore.start"),
+		});
+		const view = within(dialog);
+		const name = await view.findByLabelText("Name");
+		await user.clear(name);
+		await user.type(name, "orders_copy");
+		await user.click(view.getByRole("button", { name: "Restore" }));
+
+		expect((await view.findByRole("alert")).textContent).toBe(
+			`Restore not started${NOT_RECORDED}`,
+		);
+		expect(name).toHaveValue("orders_copy");
+	});
 });

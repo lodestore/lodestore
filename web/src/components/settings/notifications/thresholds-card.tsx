@@ -28,6 +28,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 
 const text = copy.notifications.thresholds;
 const TOAST_MS = 4000;
@@ -160,7 +161,7 @@ function ThresholdsForm({ saved }: { saved: AlertThresholds }) {
 					{put.isError && (
 						<Alert variant="destructive" role="alert">
 							<AlertDescription>
-								{text.saveFailed(put.error.message)}
+								{failure(put.error, text.saveFailed(put.error.message))}
 							</AlertDescription>
 						</Alert>
 					)}

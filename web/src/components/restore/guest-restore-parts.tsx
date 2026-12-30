@@ -40,6 +40,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import type { Seg } from "@/copy.restore";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
@@ -136,9 +137,13 @@ export function submitMessage(
 	failed: string,
 ) {
 	if (error === null) return undefined;
-	return (
-		REFUSED_CODES.has(error.code) ? copy.errors.refused : copy.errors.submit
-	)(failed, error.message);
+	return failure(
+		error,
+		(REFUSED_CODES.has(error.code) ? copy.errors.refused : copy.errors.submit)(
+			failed,
+			error.message,
+		),
+	);
 }
 
 export function ConfirmCheckbox({
@@ -170,13 +175,17 @@ export function SubmitAlert({
 	message,
 	onRetry,
 }: {
-	message: string;
+	message: ReactNode;
 	onRetry?: () => void;
 }) {
 	return (
 		<Alert variant="destructive" role="alert">
 			<AlertDescription className="flex flex-col items-start gap-2">
-				<TextWithPaths text={message} />
+				{typeof message === "string" ? (
+					<TextWithPaths text={message} />
+				) : (
+					message
+				)}
 				{onRetry && (
 					<Button type="button" variant="outline" size="sm" onClick={onRetry}>
 						{text.retry}

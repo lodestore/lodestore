@@ -148,12 +148,12 @@ The server has its own alert of this type when it lost its list of repositories,
 
 ### What to do when the log is not confirmed
 
-This version has no Audit log page in the web interface yet. Where an alert names that page, acknowledge a gap, accept a repository (`"use": true`) or stop using it (`"use": false`) through the [REST API](/docs/reference/api/#checking-the-log), which asks for the password of an administrator again.
+Where an alert names the Audit log page, that is **Settings, Audit log** in the web interface: the [audit log guide](/docs/guides/audit-log/) says how to acknowledge a gap and how to accept a repository or stop using it. Each asks for the password of an administrator who has not entered it in the last 15 minutes. The same decisions can be made through the [REST API](/docs/reference/api/#checking-the-log), with `"use": true` to accept a repository and `"use": false` to stop using it.
 
 | What happened | What to do |
 |---|---|
 | A repository moved. | If you changed its address yourself, compare the old and the new address in the alert with what you set, then accept it. If you did not, find out who edited the database. |
-| You no longer use a repository for the log, or it is disconnected. | Stop using it. Backups to a repository that is only removed from the log go on. To use it again, accept it: the password and a reason, and the decision is recorded. |
+| You no longer use a repository for the log, or it is disconnected. | Stop using it. Backups to a repository that is only removed from the log go on. To use it again, choose **Use again** and give a reason; the decision is recorded. |
 | A repository holds another key or other contents. | If you put another repository in its place yourself, accept it: that works when the server opens it with its own key. If you did not, find out who edited the database or the bucket, then stop using it. The alert also gives both addresses if the repository moved as well. |
 | The server lost its list of repositories. | Accept or stop using every repository. Until the last decision, no gap can be acknowledged and no retention period set. |
 | It cannot be reached or listed. | Check the network and the credentials of the server. For `s3:ListBucketVersions`, allow the server to list versions. |

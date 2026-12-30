@@ -1,4 +1,10 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import {
+	type FormEvent,
+	type ReactNode,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
 import { ApiError, onStepUpRequired } from "@/api/fetcher";
 import { useStepUp } from "@/api/gen/endpoints";
 import { RowField } from "@/components/policies/form-field";
@@ -14,13 +20,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal } from "@/lib/failure";
 
 type Waiting = { promise: Promise<boolean>; resolve: (ok: boolean) => void };
 
 export function StepUpDialog() {
 	const [open, setOpen] = useState(false);
 	const [password, setPassword] = useState("");
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const waiting = useRef<Waiting>(undefined);
 	const returnFocus = useRef<HTMLElement | null>(null);
 	const stepUp = useStepUp({ mutation: { gcTime: 0 } });
@@ -76,10 +83,19 @@ export function StepUpDialog() {
 						setError(copy.stepUp.wrong);
 					} else if (e instanceof ApiError && e.status === 429) {
 						setError(copy.login.rateLimited(e.retryAfter ?? 60));
-					} else if (e instanceof ApiError && e.status === 503) {
+					} else if (
+						e instanceof ApiError &&
+						e.status === 503 &&
+						!isAuditRefusal(e)
+					) {
 						setError(copy.login.busy(e.retryAfter ?? 5));
 					} else {
-						setError(copy.errors.submit(copy.stepUp.action, e.message));
+						// One element: the field's error lays its children in a row.
+						setError(
+							<span>
+								{failure(e, copy.errors.submit(copy.stepUp.action, e.message))}
+							</span>,
+						);
 					}
 				},
 			},

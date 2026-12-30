@@ -14,6 +14,8 @@ export class ApiError extends Error {
 	readonly check?: CheckResult;
 	readonly gap?: PgPitrGapDto;
 	readonly timelines?: number[];
+	/** The action that did not start; only with `audit_unavailable`. */
+	readonly action?: string;
 
 	constructor(
 		status: number,
@@ -26,6 +28,7 @@ export class ApiError extends Error {
 			check?: CheckResult;
 			gap?: PgPitrGapDto;
 			timelines?: number[];
+			action?: string;
 		} = {},
 	) {
 		super(message);
@@ -38,6 +41,7 @@ export class ApiError extends Error {
 		this.check = details.check;
 		this.gap = details.gap;
 		this.timelines = details.timelines;
+		this.action = details.action;
 	}
 }
 
@@ -138,6 +142,7 @@ export async function apiFetch<T>(
 			check?: CheckResult;
 			gap?: PgPitrGapDto;
 			timelines?: number[];
+			action?: string;
 		} | null;
 		const retryAfter = Number(response.headers.get("Retry-After"));
 		const error = new ApiError(
@@ -153,6 +158,7 @@ export async function apiFetch<T>(
 				check: body?.check,
 				gap: body?.gap,
 				timelines: body?.timelines,
+				action: body?.action,
 			},
 		);
 		if (response.status === 401 && !AUTH_PATHS.includes(url)) {
@@ -178,6 +184,11 @@ export async function apiFetch<T>(
 	}
 
 	if (response.status === 204) return undefined as T;
+	// A 202 may only say that the work has begun.
+	if (response.status === 202) {
+		const body = await response.text();
+		return (body ? JSON.parse(body) : undefined) as T;
+	}
 	if (responseType === "blob") return (await response.blob()) as T;
 	return (await response.json()) as T;
 }

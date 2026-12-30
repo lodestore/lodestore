@@ -14,7 +14,14 @@ import type {
 	JobPage,
 	JobSummary,
 } from "@/api/gen/model";
-import { apiError, renderApp, type roleScopes, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	type roleScopes,
+	useSignedIn,
+} from "@/test/app";
 import { containerFacts } from "@/test/container";
 import { server } from "@/test/server";
 import { vmFacts } from "@/test/vm";
@@ -3166,4 +3173,31 @@ it("says why a cluster restore was cancelled when its author lost the right to i
 			"Not started: the user who asked for this restore no longer has the right to it.",
 		),
 	).toBeVisible();
+});
+
+describe("Cancel job: an audit refusal", () => {
+	it("is shown in the confirmation", async () => {
+		mockJobs(() =>
+			page([makeJob("run-1", { state: "running", finished_at: null })]),
+		);
+		server.use(
+			http.post("/api/v1/jobs/:id/cancel", () => auditRefusal("job.cancel")),
+		);
+		await openJobs();
+		await userEvent.click(
+			await screen.findByRole("button", { name: "Actions for web-1" }),
+		);
+		await userEvent.click(
+			await screen.findByRole("menuitem", { name: "Cancel job" }),
+		);
+		const dialog = await screen.findByRole("alertdialog");
+		await userEvent.click(
+			within(dialog).getByRole("button", { name: "Cancel job" }),
+		);
+
+		expect(
+			await within(dialog).findByText("Job not cancelled"),
+		).toBeInTheDocument();
+		expect(within(dialog).getByText(NOT_RECORDED)).toBeInTheDocument();
+	});
 });

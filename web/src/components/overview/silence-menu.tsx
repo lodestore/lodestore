@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 
 const TOAST_MS = 4_000;
 const text = copy.overview.alerts.silence;
@@ -55,7 +56,8 @@ export function useSilence(hostId: string, hostname: string) {
 						refresh();
 					},
 					onError: (error) =>
-						toast.error(
+						toastFailure(
+							error,
 							copy.errors.submit(text.failed(hostname), error.message),
 						),
 				},
@@ -69,7 +71,8 @@ export function useSilence(hostId: string, hostname: string) {
 						refresh();
 					},
 					onError: (error) =>
-						toast.error(
+						toastFailure(
+							error,
 							copy.errors.submit(text.resumeFailed(hostname), error.message),
 						),
 				},

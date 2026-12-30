@@ -17516,7 +17516,7 @@
               "string",
               "null"
             ],
-            "description": "Where the log knows it, if it has moved."
+            "description": "Where the log knows it, if it has moved or is no longer connected."
           },
           "place": {
             "type": [

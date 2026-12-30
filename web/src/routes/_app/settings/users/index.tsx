@@ -31,6 +31,7 @@ import {
 } from "@/components/settings/users/users-table";
 import { Button } from "@/components/ui/button";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { sessionQuery, useCan, useSession } from "@/lib/session";
 
 const text = copy.users;
@@ -105,7 +106,10 @@ function Users({
 					request.reset();
 				},
 				onError: (error) =>
-					toast.error(copy.errors.submit(text.newLinkAction, error.message)),
+					toastFailure(
+						error,
+						copy.errors.submit(text.newLinkAction, error.message),
+					),
 			},
 		);
 	}
@@ -120,7 +124,10 @@ function Users({
 				{
 					onSuccess: () => toast.success(text.enabled(user.username)),
 					onError: (error) =>
-						toast.error(copy.errors.submit(text.enableAction, error.message)),
+						toastFailure(
+							error,
+							copy.errors.submit(text.enableAction, error.message),
+						),
 				},
 			);
 		} else {

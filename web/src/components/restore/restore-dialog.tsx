@@ -48,6 +48,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import { displayName } from "@/lib/names";
 import { useCan } from "@/lib/session";
@@ -521,11 +522,14 @@ function RestoreForm({
 				{restore.isError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							<TextWithPaths
-								text={(REFUSED_CODES.has(restore.error.code)
-									? copy.errors.refused
-									: copy.errors.submit)(text.failed, restore.error.message)}
-							/>
+							{failure(
+								restore.error,
+								<TextWithPaths
+									text={(REFUSED_CODES.has(restore.error.code)
+										? copy.errors.refused
+										: copy.errors.submit)(text.failed, restore.error.message)}
+								/>,
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

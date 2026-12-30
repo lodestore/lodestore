@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, toastFailure } from "@/lib/failure";
 
 const TOAST_MS = 8000;
 
@@ -96,12 +97,15 @@ export function CancelJobDialog({
 				{cancel.isError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							<TextWithPaths
-								text={copy.errors.submit(
-									copy.jobs.cancelFailed,
-									cancel.error.message,
-								)}
-							/>
+							{failure(
+								cancel.error,
+								<TextWithPaths
+									text={copy.errors.submit(
+										copy.jobs.cancelFailed,
+										cancel.error.message,
+									)}
+								/>,
+							)}
 						</AlertDescription>
 					</Alert>
 				)}
@@ -157,7 +161,8 @@ export function useRerunAction({ open = false }: { open?: boolean } = {}) {
 						);
 					},
 					onError: (error) =>
-						toast.error(
+						toastFailure(
+							error,
 							<TextWithPaths
 								text={copy.errors.submit(copy.jobs.rerunFailed, error.message)}
 							/>,

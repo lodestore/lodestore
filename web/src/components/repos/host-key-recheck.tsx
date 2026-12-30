@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Fingerprint, TriangleAlert } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { ApiError } from "@/api/fetcher";
 import {
@@ -21,11 +21,12 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, toastFailure } from "@/lib/failure";
 
 export function HostKeyRecheck({ repositoryId }: { repositoryId: string }) {
 	const queryClient = useQueryClient();
 	const [offer, setOffer] = useState<HostKeyOffer>();
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const check = useCheckHostKey();
 	const trust = useReplaceHostKey();
 
@@ -42,7 +43,8 @@ export function HostKeyRecheck({ repositoryId }: { repositoryId: string }) {
 				onSuccess: (result) =>
 					result.matches ? toast.success(copy.hostKey.same) : setOffer(result),
 				onError: (e) =>
-					toast.error(
+					toastFailure(
+						e,
 						copy.errors.submit(copy.hostKey.recheckFailed, e.message),
 					),
 			},
@@ -65,9 +67,12 @@ export function HostKeyRecheck({ repositoryId }: { repositoryId: string }) {
 		} catch (e) {
 			if (e instanceof ApiError && e.code === "step_up_required") return;
 			setError(
-				copy.errors.submit(
-					copy.hostKey.recheckFailed,
-					e instanceof Error ? e.message : undefined,
+				failure(
+					e,
+					copy.errors.submit(
+						copy.hostKey.recheckFailed,
+						e instanceof Error ? e.message : undefined,
+					),
 				),
 			);
 		}

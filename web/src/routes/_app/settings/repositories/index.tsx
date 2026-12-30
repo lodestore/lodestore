@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { MoreHorizontal } from "lucide-react";
-import { toast } from "sonner";
 import {
 	getGetRepositoryQueryKey,
 	getListRepositoriesQueryKey,
@@ -50,6 +49,7 @@ import {
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { repositoriesQuery, useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
@@ -189,7 +189,7 @@ function RowActions({ repository }: { repository: RepositorySummary }) {
 	const recheck = useRecheck({
 		mutation: {
 			onError: (e) =>
-				toast.error(copy.errors.submit(copy.repos.checkFailed, e.message)),
+				toastFailure(e, copy.errors.submit(copy.repos.checkFailed, e.message)),
 			onSuccess: () =>
 				Promise.all([
 					queryClient.invalidateQueries({
